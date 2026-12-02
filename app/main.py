@@ -11,11 +11,14 @@ from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .db import connect, init_db, transaction
 
 DEFAULT_DB_PATH = os.environ.get("EMB_DB_PATH", "data/embroidery.db")
+
+# 结算状态（按批）：在绣/待核 → 待结算；完工或核针后 → 已结算；旧批无锁价 → 未计价
+SETTLED_STATUSES = ("completed", "verified")
 
 
 # ---------- 请求模型 ----------
@@ -43,6 +46,25 @@ class ClaimRequest(BaseModel):
 class VerifyRequest(BaseModel):
     confirmed_stitch: int = Field(ge=0, description="工人核定的最后绣好的一针；"
                                                   "可填本批内针位或领批前已确认针位")
+
+
+class PriceEntryIn(BaseModel):
+    color: str = Field(min_length=1, description="线色")
+    price_li: int = Field(ge=0, description="每针工价，单位厘（非负整数）")
+
+
+class PriceListCreate(BaseModel):
+    entries: list[PriceEntryIn] = Field(min_length=1, description="按线色登记的每针工价（整表）")
+    note: str | None = Field(default=None, description="备注（如调价说明）")
+
+    @field_validator("entries")
+    @classmethod
+    def _no_duplicate_color(cls, v: list[PriceEntryIn]) -> list[PriceEntryIn]:
+        colors = [e.color for e in v]
+        dup = sorted({c for c in colors if colors.count(c) > 1})
+        if dup:
+            raise ValueError(f"线色在表内重复登记：{', '.join(dup)}")
+        return v
 
 
 # ---------- 领域工具 ----------
@@ -75,6 +97,108 @@ def _breakdown(ranged: list[dict], start: int, end: int) -> list[dict]:
             parts.append({"color": s["color"], "from": lo, "to": hi,
                           "stitches": hi - lo + 1})
     return parts
+
+
+def _yuan(amount_li: int) -> str:
+    """厘转元展示：1000 厘 = 1 元，保留三位小数。"""
+    return f"{amount_li / 1000:.3f}"
+
+
+def _get_active_price_list(conn):
+    """当前生效价目表；未启用时为 None。"""
+    return conn.execute(
+        "SELECT * FROM price_lists WHERE status='active'").fetchone()
+
+
+def _price_list_view(conn, row) -> dict:
+    entries = [dict(r) for r in conn.execute(
+        "SELECT color, price_li FROM price_entries"
+        " WHERE price_list_id=? ORDER BY color", (row["id"],)).fetchall()]
+    return {
+        "price_list_id": row["id"],
+        "status": row["status"],
+        "note": row["note"],
+        "created_at": row["created_at"],
+        "validated_at": row["validated_at"],
+        "entries": entries,
+    }
+
+
+def _locked_prices(conn, batch_id: int) -> list[dict]:
+    """批次锁定的各色单价（领针时的快照，单位厘）。"""
+    return [dict(r) for r in conn.execute(
+        "SELECT color, price_li FROM batch_prices WHERE batch_id=? ORDER BY id",
+        (batch_id,)).fetchall()]
+
+
+def _required_colors(ranged: list[dict], start: int, end: int) -> list[str]:
+    """批次 [start, end] 实际覆盖到的线色（按缝制顺序、去重）。"""
+    seen: dict[str, None] = {}
+    for part in _breakdown(ranged, start, end):
+        seen.setdefault(part["color"], None)
+    return list(seen.keys())
+
+
+def _batch_wage(conn, batch) -> dict:
+    """按批结算工费：确认针数按完工/核针口径计算，单价用批次锁价快照。"""
+    ranged = _segment_ranges(_load_segments(conn, batch["frame_id"]))
+    locked = _locked_prices(conn, batch["id"])
+    base = {
+        "batch_id": batch["id"],
+        "frame_id": batch["frame_id"],
+        "request_id": batch["request_id"],
+        "status": batch["status"],
+        "price_list_id": batch["price_list_id"],
+        "start_stitch": batch["start_stitch"],
+        "end_stitch": batch["end_stitch"],
+    }
+
+    # 旧卷里的旧批：没有任何工价记录
+    if not locked:
+        return {**base, "settlement_status": "unpriced",
+                "message": "旧批没有工价记录，未计价",
+                "lines": [], "total_wage_li": None, "total_wage_yuan": None}
+
+    # 完工或核针前：待结算，暂不计金额
+    if batch["status"] not in SETTLED_STATUSES:
+        lines = [{
+            "color": p["color"], "price_li": p["price_li"],
+            "confirmed_stitches": None, "wage_li": None,
+        } for p in locked]
+        return {**base, "settlement_status": "pending",
+                "message": "完工或核针前显示待结算，暂不计工费",
+                "lines": lines, "total_wage_li": None, "total_wage_yuan": None}
+
+    # 已结算口径：完工按整批；核针只算首针到核定针位（核定 0 针 → 空区间 → 记零）
+    if batch["status"] == "completed":
+        eff_end = batch["end_stitch"]
+    else:
+        eff_end = batch["verified_stitch"]
+    eff_start = batch["start_stitch"]
+    confirmed_parts = (_breakdown(ranged, eff_start, eff_end)
+                       if eff_end >= eff_start else [])
+    # 同一线色可能分处多个色段，按色聚合确认针数
+    stitches_by_color: dict[str, int] = {}
+    for part in confirmed_parts:
+        stitches_by_color[part["color"]] = (
+            stitches_by_color.get(part["color"], 0) + part["stitches"])
+
+    lines: list[dict] = []
+    total = 0
+    for p in locked:
+        stitches = stitches_by_color.get(p["color"], 0)
+        wage = stitches * p["price_li"]
+        total += wage
+        lines.append({"color": p["color"], "price_li": p["price_li"],
+                      "confirmed_stitches": stitches, "wage_li": wage,
+                      "wage_yuan": _yuan(wage)})
+    return {**base, "settlement_status": "settled",
+            "effective_from": eff_start if confirmed_parts else None,
+            "effective_to": eff_end if confirmed_parts else None,
+            "verified_stitch": batch["verified_stitch"],
+            "lines": lines,
+            "total_confirmed_stitches": sum(l["confirmed_stitches"] for l in lines),
+            "total_wage_li": total, "total_wage_yuan": _yuan(total)}
 
 
 def _load_segments(conn, frame_id: int) -> list[dict]:
@@ -110,6 +234,7 @@ def _batch_view(conn, row, *, with_breakdown: bool = True) -> dict:
         "stitches": row["end_stitch"] - row["start_stitch"] + 1,
         "status": row["status"],
         "verified_stitch": row["verified_stitch"],
+        "price_list_id": row["price_list_id"],
         "created_at": row["created_at"],
         "completed_at": row["completed_at"],
         "voided_at": row["voided_at"],
@@ -118,6 +243,7 @@ def _batch_view(conn, row, *, with_breakdown: bool = True) -> dict:
     if with_breakdown:
         ranged = _segment_ranges(_load_segments(conn, row["frame_id"]))
         view["color_segments"] = _breakdown(ranged, row["start_stitch"], row["end_stitch"])
+    view["locked_prices"] = _locked_prices(conn, row["id"])
     return view
 
 
@@ -212,6 +338,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 "confirmed_pos": confirmed,
                 "total_stitches": total,
                 "next_stitch": confirmed + 1 if confirmed < total else None,
+                "active_price_list_id": (_get_active_price_list(conn) or {"id": None})["id"],
                 "segments": ranged,
                 "active_batch": _batch_view(conn, active) if active else None,
                 "pending_verification": pending,
@@ -243,6 +370,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
         - 同一请求号重发返回原批；但原批已因断线作废（含已核针）时拒绝。
         - 同一绣框须等当前批完工或核针后才发下一批。
+        - 已启用价目表时锁定该批各色当时单价；缺线色工价则指出缺色并退回，
+          不生成批次，补价后可用同一请求号再领。
         """
         with transaction(path) as conn:
             # 幂等：请求号已存在 → 返回原批或拒绝
@@ -283,14 +412,38 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
             start = confirmed + 1
             end = min(confirmed + body.max_stitches, total)
+
+            # 启用价目表后：本批覆盖到的线色都必须有价，缺色先指出并退回，
+            # 不写批次记录，补价后可用同一请求号再领
+            active_list = _get_active_price_list(conn)
+            price_list_id = None
+            locked: list[tuple[str, int]] = []
+            if active_list is not None:
+                ranged = _segment_ranges(_load_segments(conn, frame_id))
+                colors = _required_colors(ranged, start, end)
+                priced = {r["color"]: r["price_li"] for r in conn.execute(
+                    "SELECT color, price_li FROM price_entries"
+                    " WHERE price_list_id=?", (active_list["id"],)).fetchall()}
+                missing = [c for c in colors if c not in priced]
+                if missing:
+                    raise _err(409, "价目表缺线色工价，已退回；补价后可用原请求号再领",
+                               request_id=body.request_id, missing_colors=missing)
+                price_list_id = active_list["id"]
+                locked = [(c, priced[c]) for c in colors]
+
             cur = conn.execute(
                 "INSERT INTO batches(frame_id, request_id, machine_id,"
-                " max_stitches, start_stitch, end_stitch, status, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, 'active', ?)",
+                " max_stitches, start_stitch, end_stitch, status, price_list_id,"
+                " created_at) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)",
                 (frame_id, body.request_id, body.machine_id, body.max_stitches,
-                 start, end, _now()))
+                 start, end, price_list_id, _now()))
+            batch_id = cur.lastrowid
+            for color, price_li in locked:
+                conn.execute(
+                    "INSERT INTO batch_prices(batch_id, color, price_li)"
+                    " VALUES (?, ?, ?)", (batch_id, color, price_li))
             row = conn.execute("SELECT * FROM batches WHERE id=?",
-                               (cur.lastrowid,)).fetchone()
+                               (batch_id,)).fetchone()
             return _batch_view(conn, row)
 
     # ----- 完工 / 断线 / 核针 -----
@@ -366,6 +519,101 @@ def create_app(db_path: str | None = None) -> FastAPI:
             return {"batch_id": batch_id, "status": "verified",
                     "confirmed_pos": body.confirmed_stitch,
                     "resume_from": body.confirmed_stitch + 1}
+
+    # ----- 价目表 -----
+
+    @app.post("/price-lists", status_code=201, tags=["价目表"])
+    def create_price_list(body: PriceListCreate):
+        """登记整表工价（按线色，每针工价为非负整数厘）。
+
+        提交后仅生成草稿（draft），处于调价校验期：机台仍按旧表照常领针，
+        待校验通过整表生效后才作为新批锁价依据。
+        """
+        with transaction(path) as conn:
+            cur = conn.execute(
+                "INSERT INTO price_lists(status, note, created_at)"
+                " VALUES ('draft', ?, ?)", (body.note, _now()))
+            price_list_id = cur.lastrowid
+            for e in body.entries:
+                conn.execute(
+                    "INSERT INTO price_entries(price_list_id, color, price_li)"
+                    " VALUES (?, ?, ?)", (price_list_id, e.color, e.price_li))
+            row = conn.execute("SELECT * FROM price_lists WHERE id=?",
+                               (price_list_id,)).fetchone()
+            return _price_list_view(conn, row)
+
+    @app.post("/price-lists/{price_list_id}/validate", tags=["价目表"])
+    def validate_price_list(price_list_id: int):
+        """校验通过：草稿整表生效；旧生效表整表转为 superseded（同一事务完成）。"""
+        with transaction(path) as conn:
+            row = conn.execute("SELECT * FROM price_lists WHERE id=?",
+                               (price_list_id,)).fetchone()
+            if row is None:
+                raise _err(404, f"价目表 {price_list_id} 不存在")
+            if row["status"] != "draft":
+                raise _err(409, "只有草稿价目表才能校验生效",
+                           price_list_id=price_list_id, status=row["status"])
+            conn.execute(
+                "UPDATE price_lists SET status='superseded' WHERE status='active'")
+            conn.execute(
+                "UPDATE price_lists SET status='active', validated_at=? WHERE id=?",
+                (_now(), price_list_id))
+            row = conn.execute("SELECT * FROM price_lists WHERE id=?",
+                               (price_list_id,)).fetchone()
+            return _price_list_view(conn, row)
+
+    @app.get("/price-lists", tags=["价目表"])
+    def list_price_lists():
+        """全部价目表（草稿/生效/已被替代），新表在前。"""
+        with closing(connect(path)) as conn:
+            rows = conn.execute(
+                "SELECT * FROM price_lists ORDER BY id DESC").fetchall()
+            return [_price_list_view(conn, r) for r in rows]
+
+    @app.get("/price-lists/active", tags=["价目表"])
+    def get_active_price_list():
+        """当前生效价目表；尚未启用时返回 404。"""
+        with closing(connect(path)) as conn:
+            row = _get_active_price_list(conn)
+            if row is None:
+                raise _err(404, "尚未启用任何价目表，领针不锁价、批次工费未计价")
+            return _price_list_view(conn, row)
+
+    @app.get("/price-lists/{price_list_id}", tags=["价目表"])
+    def get_price_list(price_list_id: int):
+        """按号查价目表（含草稿与历史表）。"""
+        with closing(connect(path)) as conn:
+            row = conn.execute("SELECT * FROM price_lists WHERE id=?",
+                               (price_list_id,)).fetchone()
+            if row is None:
+                raise _err(404, f"价目表 {price_list_id} 不存在")
+            return _price_list_view(conn, row)
+
+    # ----- 工费结算 -----
+
+    @app.get("/batches/{batch_id}/wage", tags=["工费"])
+    def get_batch_wage(batch_id: int):
+        """按批号查工费：各色确认针数、锁定单价与总工费。
+
+        - 在绣/待核批显示「待结算」，只列锁定单价，暂不计金额；
+        - 完工批按整批计；断线核针批只算本批首针到核定针位的部分，
+          核定一针未绣好则总工费记零；
+        - 沿用旧 SQLite 卷、没有锁价记录的旧批显示「未计价」。
+        金额单位为厘，同时给出元（1000 厘 = 1 元）。
+        """
+        with closing(connect(path)) as conn:
+            batch = _get_batch(conn, batch_id)
+            return _batch_wage(conn, batch)
+
+    @app.get("/frames/{frame_id}/wages", tags=["工费"])
+    def list_frame_wages(frame_id: int):
+        """绣框下各批工费一览（含待结算与未计价的旧批）。"""
+        with closing(connect(path)) as conn:
+            _get_frame(conn, frame_id)
+            rows = conn.execute(
+                "SELECT * FROM batches WHERE frame_id=? ORDER BY id",
+                (frame_id,)).fetchall()
+            return [_batch_wage(conn, r) for r in rows]
 
     return app
 
